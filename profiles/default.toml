@@ -16,7 +16,7 @@ from = "BTN_SOUTH"
 to = { pad = "BTN_SOUTH" }
 
 # Botón trasero BTN_C -> se conserva en el gamepad virtual (el dispositivo
-# virtual declara los códigos que use el perfil).
+# virtual siempre declara BTN_C/BTN_Z además de los botones básicos).
 [[bind]]
 from = "BTN_C"
 to = { pad = "BTN_C" }

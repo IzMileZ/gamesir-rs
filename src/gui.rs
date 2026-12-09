@@ -287,12 +287,20 @@ impl Poller {
         if let Some(old) = self.pad {
             let _ = self.ctl(libc::EPOLL_CTL_DEL, old);
         }
-        if let Some(new) = fd
-            && let Err(e) = self.ctl(libc::EPOLL_CTL_ADD, new)
-        {
-            eprintln!("[!] epoll: {e}");
+        // Solo se registra el fd si epoll lo acepta. Si no, el estado
+        // interno debe decir "no se sondea nada" (el viejo ya se retiró):
+        // registrarlo igual haría que las llamadas siguientes con el mismo
+        // fd retornaran temprano y nunca se reintentara.
+        match fd {
+            Some(new) => match self.ctl(libc::EPOLL_CTL_ADD, new) {
+                Ok(()) => self.pad = Some(new),
+                Err(e) => {
+                    eprintln!("[!] epoll: no se puede sondear el mando: {e}");
+                    self.pad = None;
+                }
+            },
+            None => self.pad = None,
         }
-        self.pad = fd;
     }
 
     fn wait(&self, timeout: Duration) {
@@ -331,14 +339,18 @@ struct Worker {
 impl Worker {
     fn new(cmds: Receiver<Command>, wake: Arc<WakeFd>, out: Sender<Event>) -> io::Result<Self> {
         let poller = Poller::new(wake.0)?;
+        // La firma inicial debe ser la del perfil con el que arranca el
+        // worker; calcularla de un perfil distinto la dejaría desincronizada.
+        let profile = Profile::embedded_default();
+        let signature = profile.caps_signature();
         Ok(Self {
             cmds,
             wake,
             poller,
             out,
             state: State::Idle,
-            profile: Profile::embedded_default(),
-            signature: Profile::default().caps_signature(),
+            profile,
+            signature,
             pending: None,
             buf: Vec::with_capacity(64),
             last_detect: Instant::now(),
@@ -1869,4 +1881,45 @@ fn list_profiles(dir: &Path) -> Vec<PathBuf> {
     };
     paths.sort();
     paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_arranca_con_la_firma_de_su_perfil_inicial() {
+        let (_cmd_tx, cmd_rx) = channel();
+        let (ev_tx, _ev_rx) = channel();
+        let wake = Arc::new(WakeFd::new().expect("eventfd"));
+        let worker = Worker::new(cmd_rx, wake, ev_tx).expect("worker");
+
+        // La firma inicial debe corresponder al perfil con el que arranca el
+        // worker (el embebido, con sus binds), no a otro perfil distinto.
+        assert_eq!(worker.signature, worker.profile.caps_signature());
+        // Las dos firmas difieren de verdad: el perfil embebido tiene binds
+        // y Profile::default() ninguno, así que la comparación captura la
+        // regresión si alguien vuelve a mezclarlos.
+        assert_ne!(worker.signature, Profile::default().caps_signature());
+    }
+
+    #[test]
+    fn set_pad_solo_registra_fds_que_epoll_acepta() {
+        let wake = WakeFd::new().expect("eventfd");
+        let mut poller = Poller::new(wake.0).expect("poller");
+
+        // Un fd inválido no lo acepta epoll (EBADF): el Poller no debe
+        // quedar con estado "sondeando" porque si no, las llamadas
+        // siguientes con el mismo fd retornan temprano y nunca reintentan.
+        poller.set_pad(Some(-1));
+        assert_eq!(poller.pad, None);
+
+        // Un fd válido sí se registra (aunque antes haya fallado uno), y
+        // set_pad(None) lo retira.
+        let pad_wake = WakeFd::new().expect("eventfd");
+        poller.set_pad(Some(pad_wake.0));
+        assert_eq!(poller.pad, Some(pad_wake.0));
+        poller.set_pad(None);
+        assert_eq!(poller.pad, None);
+    }
 }

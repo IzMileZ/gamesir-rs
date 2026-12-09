@@ -33,11 +33,19 @@ const POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// Cadencia del modo stick-a-ratón (~125 Hz).
 const MOUSE_TICK: Duration = Duration::from_millis(8);
 
-const BASE_PAD_KEYS: [KeyCode; 11] = [
+/// Teclas que el gamepad virtual declara siempre, sin necesidad de que un
+/// bind las use: son exactamente las que `passthrough_key` puede emitir
+/// (los botones del mando pasan tal cual), así que el dispositivo virtual
+/// debe declararlas todas o los consumidores las ignoran en silencio.
+/// BTN_C/BTN_Z son los botones traseros; BTN_TL2/BTN_TR2 no están porque
+/// viajan solo como eje analógico.
+const BASE_PAD_KEYS: [KeyCode; 13] = [
     KeyCode::BTN_SOUTH,
     KeyCode::BTN_EAST,
+    KeyCode::BTN_C,
     KeyCode::BTN_NORTH,
     KeyCode::BTN_WEST,
+    KeyCode::BTN_Z,
     KeyCode::BTN_TL,
     KeyCode::BTN_TR,
     KeyCode::BTN_SELECT,
@@ -59,7 +67,10 @@ fn passthrough_key(code: KeyCode) -> Option<Action> {
     if code == KeyCode::BTN_TL2 || code == KeyCode::BTN_TR2 {
         return None;
     }
-    (0x130..=0x13f)
+    // Rango de botones de gamepad: BTN_SOUTH (0x130) .. BTN_THUMBR (0x13e).
+    // 0x13f no es un código definido (lo siguiente es BTN_TOOL_PEN), así que
+    // se excluye: todo lo que se emite debe estar en BASE_PAD_KEYS.
+    (0x130..=0x13e)
         .contains(&code.0)
         .then_some(Action::Pad(code))
 }
@@ -537,17 +548,32 @@ pub struct VirtualOutputs {
     pub nodes: Nodes,
 }
 
+/// Códigos que el gamepad virtual declara en su bitmap de capacidades: las
+/// teclas base (todo lo que `passthrough_key` puede emitir) más los destinos
+/// de tipo pad de los binds del perfil. Las teclas de teclado y los botones
+/// de ratón van a sus propios dispositivos virtuales y nunca se declaran
+/// aquí.
+fn pad_key_declarations(profile: &Profile) -> AttributeSet<KeyCode> {
+    let mut pad_keys = AttributeSet::<KeyCode>::new();
+    for key in BASE_PAD_KEYS {
+        pad_keys.insert(key);
+    }
+    for bind in &profile.binds {
+        if let Action::Pad(code) = bind.to {
+            pad_keys.insert(code);
+        }
+    }
+    pad_keys
+}
+
 impl VirtualOutputs {
     pub fn new(profile: &Profile) -> io::Result<Self> {
-        let mut pad_keys = AttributeSet::<KeyCode>::new();
-        for key in BASE_PAD_KEYS {
-            pad_keys.insert(key);
-        }
+        let pad_keys = pad_key_declarations(profile);
         let mut kb_keys = AttributeSet::<KeyCode>::new();
         let mut mouse_keys = AttributeSet::<KeyCode>::new();
         for bind in &profile.binds {
             match bind.to {
-                Action::Pad(code) => pad_keys.insert(code),
+                Action::Pad(_) => {}
                 Action::Key(code) => kb_keys.insert(code),
                 Action::Mouse(code) => mouse_keys.insert(code),
                 Action::Ignore => {}
@@ -1179,7 +1205,7 @@ mod tests {
             Some(Action::Pad(KeyCode::BTN_THUMBR))
         );
         // Los botones traseros BTN_C/BTN_Z también pasan: el gamepad virtual
-        // los declara solo si algún bind los usa.
+        // los declara siempre (están en BASE_PAD_KEYS).
         assert_eq!(
             passthrough_key(KeyCode::BTN_C),
             Some(Action::Pad(KeyCode::BTN_C))
@@ -1189,6 +1215,53 @@ mod tests {
         assert_eq!(passthrough_key(KeyCode::BTN_TR2), None);
         // Fuera del rango gamepad (teclado, ratón) no se reenvía nada.
         assert_eq!(passthrough_key(KeyCode::KEY_A), None);
+    }
+
+    #[test]
+    fn passthrough_only_emits_codes_the_virtual_pad_declares() {
+        // Todo lo que passthrough_key reenvía debe estar declarado en el
+        // bitmap de capacidades del gamepad virtual; si no, los consumidores
+        // (SDL/juegos) ignoran el código en silencio. Con un perfil sin
+        // binds, el gamepad virtual solo declara BASE_PAD_KEYS.
+        for code in 0x130..=0x13f {
+            let key = KeyCode(code);
+            if let Some(Action::Pad(emitted)) = passthrough_key(key) {
+                assert!(
+                    BASE_PAD_KEYS.contains(&emitted),
+                    "passthrough emite {emitted:?} (0x{code:03x}) pero el gamepad virtual no lo declara"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pad_declarations_exclude_keyboard_and_mouse_destinations() {
+        // Los destinos de tipo key/mouse pertenecen a sus dispositivos
+        // virtuales propios y no deben filtrarse a la declaración del
+        // gamepad; los destinos pad sí se declaran.
+        let profile = Profile {
+            binds: vec![
+                crate::profile::Bind {
+                    from: KeyCode::BTN_TL,
+                    to: Action::Key(KeyCode::KEY_G),
+                },
+                crate::profile::Bind {
+                    from: KeyCode::BTN_TR,
+                    to: Action::Mouse(KeyCode::BTN_LEFT),
+                },
+                crate::profile::Bind {
+                    from: KeyCode::BTN_MODE,
+                    to: Action::Pad(KeyCode::BTN_C),
+                },
+            ],
+            ..Profile::default()
+        };
+        let declared = pad_key_declarations(&profile);
+        assert!(declared.contains(KeyCode::BTN_TL));
+        assert!(declared.contains(KeyCode::BTN_TR));
+        assert!(declared.contains(KeyCode::BTN_C));
+        assert!(!declared.contains(KeyCode::KEY_G));
+        assert!(!declared.contains(KeyCode::BTN_LEFT));
     }
 
     #[test]
